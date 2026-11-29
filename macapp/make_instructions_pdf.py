@@ -28,7 +28,6 @@ CLIENT_FG = colors.HexColor("#B42318")
 AI_BG = colors.HexColor("#E8F2FC")
 AI_FG = colors.HexColor("#175CD3")
 RULE = colors.HexColor("#D9DEE5")
-CODE_BG = colors.HexColor("#F3F6FA")
 
 ss = getSampleStyleSheet()
 H1 = ParagraphStyle("H1", parent=ss["Title"], fontSize=22, leading=26, textColor=INK,
@@ -39,8 +38,6 @@ H2 = ParagraphStyle("H2", parent=ss["Heading2"], fontSize=14, leading=18, textCo
 BODY = ParagraphStyle("Body", parent=ss["Normal"], fontSize=10, leading=14, textColor=INK,
                       spaceAfter=6)
 SMALL = ParagraphStyle("Small", parent=BODY, fontSize=9, leading=12, textColor=MUTED)
-CODE = ParagraphStyle("Code", parent=BODY, fontName="Courier", fontSize=9, leading=12,
-                      backColor=CODE_BG, borderPadding=(4, 6, 4, 6), spaceBefore=4, spaceAfter=8)
 BADGE = ParagraphStyle("Badge", parent=BODY, fontName="Helvetica-Bold", fontSize=8, leading=10,
                        alignment=TA_CENTER, spaceAfter=0)
 STEP_TITLE = ParagraphStyle("StepTitle", parent=BODY, fontName="Helvetica-Bold", spaceAfter=3)
@@ -53,10 +50,6 @@ WHO = {
 
 def p(text, style=BODY):
     return Paragraph(text, style)
-
-
-def code(text):
-    return Paragraph(text.replace("&", "&amp;").replace("<", "&lt;"), CODE)
 
 
 def step(number, who, title, *body):
@@ -147,11 +140,8 @@ def build(out, version, min_macos):
              "Save Big On Tires. Confirm with the password or Touch ID, then click "
              "<b>Open Anyway</b> again.",
              "This is needed only once per installed version. On macOS 14, right-click the "
-             "app > <b>Open</b> > <b>Open</b> also works.",
-             p("<i>For an assistant with Terminal access:</i> with the owner's explicit "
-               "agreement, this command does the same as step 3 and avoids the dialogs. "
-               "Run it after step 2:", SMALL),
-             code('xattr -dr com.apple.quarantine "/Applications/Save Big On Tires.app"')),
+             "app > <b>Open</b> > <b>Open</b> also works; on newer macOS only "
+             "<b>Open Anyway</b> does."),
         step(4, "AI", "Wait for the first-time setup",
              "The app has no window and no Dock icon; this is normal. On the first launch "
              "it downloads a browser component it uses to log into suppliers (about 150 MB, "
@@ -224,7 +214,7 @@ def build(out, version, min_macos):
              "~/SaveBigOnTires/.engine/app_logs/launcher.log."],
             ["'Save Big On Tires is damaged and can't be opened'",
              "macOS says this about unapproved downloads. Move the app to Applications and "
-             "redo step 3, or run the xattr command shown there."],
+             "redo step 3."],
             ["'Bad CPU type' or the app will not start on an older Mac",
              "This is an Intel Mac, or macOS is older than " + min_macos + ". Not supported; "
              "contact the developer."],
