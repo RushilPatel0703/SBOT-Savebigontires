@@ -44,6 +44,9 @@ from pathlib import Path
 
 APP_NAME = "Save Big On Tires"
 PORT = 8642          # not Streamlit's default 8501, so another Streamlit app can't collide
+# The build's UI smoke serves on a free port instead (build.py::ui), so an app
+# already running on this machine can't answer in place of the build under test.
+PORT = int(os.environ.get("SBOT_PORT") or PORT)
 URL = f"http://localhost:{PORT}"
 
 HOME = Path(os.environ.get("SBOT_HOME") or Path.home() / "SaveBigOnTires")

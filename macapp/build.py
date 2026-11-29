@@ -36,6 +36,7 @@ import plistlib
 import py_compile
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -247,13 +248,20 @@ def e2e(home):
 
 def ui(home):
     """Serve the dashboard from the frozen app and drive it in a browser."""
-    env = {**os.environ, "SBOT_HOME": str(home), "SBOT_NO_UI": "1"}
+    # A free port, not the app's fixed 8642: if the client's app (or an older
+    # build) is already serving there, this server fails to bind and the smoke
+    # drives that other dashboard, against its workspace, instead of this build.
+    with socket.socket() as s:
+        s.bind(("localhost", 0))
+        port = s.getsockname()[1]
+    env = {**os.environ, "SBOT_HOME": str(home), "SBOT_NO_UI": "1", "SBOT_PORT": str(port)}
     shots = DIST / "screens"
     shots.mkdir(parents=True, exist_ok=True)
     server = subprocess.Popen([str(EXE), "--sbot-serve"], env=env, cwd=home,
                               stdout=open(shots / "server.log", "w"), stderr=subprocess.STDOUT)
     try:
-        sh(sys.executable, HERE / "ui_smoke.py", "--home", home, "--shots", shots)
+        sh(sys.executable, HERE / "ui_smoke.py", "--home", home, "--shots", shots,
+           "--url", f"http://localhost:{port}")
     finally:
         server.terminate()
         try:
