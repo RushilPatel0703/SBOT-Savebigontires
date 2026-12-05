@@ -12,9 +12,20 @@ pytest.importorskip("duckdb", reason="inventory_csv imports the local warehouse"
 
 @pytest.fixture
 def inv(monkeypatch):
+    # pipelines/shared has its own `config`; another test may have cached it, and
+    # inventory_csv needs production's. Same isolation as test_catalog_locations.
+    def _ours(name):
+        return name in ("config", "inventory_csv") or name.split(".")[0] in ("core", "steps")
+
+    saved = {k: v for k, v in sys.modules.items() if _ours(k)}
+    for name in saved:
+        del sys.modules[name]
     monkeypatch.syspath_prepend(str(PRODUCTION))
     import inventory_csv
-    return inventory_csv
+    yield inventory_csv
+    for name in [k for k in sys.modules if _ours(k)]:
+        del sys.modules[name]
+    sys.modules.update(saved)
 
 
 def _export(rows):
