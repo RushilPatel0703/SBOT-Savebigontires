@@ -1754,8 +1754,17 @@ def apply_cached(fields, supplier_filter=None, write=False,
                     if df is None:
                         df = pd.read_csv(source_file, dtype=str, low_memory=False,
                                           encoding="utf-8-sig").fillna("")
-                    df.at[c["row_index"], c["value_col"]] = value
-                    dirty = True
+                    # Only a real change marks the file dirty. A row whose cached
+                    # value is already in the cell stays a candidate (its value
+                    # failed the validity check), so writing unconditionally
+                    # rewrote the file on every --apply. Each supplier runs this
+                    # once per product type, so enrich_rims re-saved the tires CSV
+                    # after augment_tires had already read it, and the upload
+                    # bundle's stale-source gate (upload_bundle.stale_sources)
+                    # then blocked on a file nobody had changed.
+                    if df.at[c["row_index"], c["value_col"]] != str(value):
+                        df.at[c["row_index"], c["value_col"]] = value
+                        dirty = True
             if dirty:
                 df.to_csv(source_file, index=False, encoding="utf-8")
                 field_stats["files_written"].append(source_file)
@@ -1926,7 +1935,9 @@ def apply_spec_cache(supplier_filter=None, write=False):
                                      encoding="utf-8-sig").fillna("")
                 for sub, value in found.items():
                     col = c["spec_cols"].get(sub)
-                    if col:   # None for a sub-field this supplier has no column for
+                    # None for a sub-field this supplier has no column for. Same
+                    # change-only rule as apply_cached(), for the same reason.
+                    if col and df.at[c["row_index"], col] != str(value):
                         df.at[c["row_index"], col] = value
                         dirty = True
         if dirty:

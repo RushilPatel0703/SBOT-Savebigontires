@@ -171,6 +171,22 @@ def stale_sources(sources):
     return stale
 
 
+# Supplier runs land on different days (North Country alone can run into the
+# next morning), so a bundle legitimately mixes CSVs of different ages. Past
+# this many days a CSV is worth naming, but it only produces a warning: new
+# products are still worth creating from week-old data, because the sync
+# corrects their price and stock afterwards.
+MAX_SOURCE_AGE_DAYS = 3
+
+
+def old_sources(sources, max_age_days=MAX_SOURCE_AGE_DAYS, now=None):
+    """[(shopify_csv, age_days)] for every source older than max_age_days, oldest first."""
+    now = now if now is not None else datetime.now().timestamp()
+    aged = [(Path(p), (now - os.path.getmtime(p)) / 86400) for p in sources]
+    return sorted([(p, a) for p, a in aged if a > max_age_days],
+                  key=lambda pa: pa[1], reverse=True)
+
+
 def _split_chunks(merged, limit_bytes):
     """Split rows into chunks by exact encoded byte size."""
     row_io = io.StringIO()
@@ -370,6 +386,9 @@ def prepare_upload_files(supplier_dirs=None, dry_run=False, out_root=None,
                 f"anyway: {detail}")
         print(f"WARNING: bundling {len(stale)} stale source(s) because "
               f"--allow-stale was given: {detail}")
+    for path, age in old_sources(sources):
+        print(f"WARNING: {path.name} is {age:.1f} days old "
+              f"(over {MAX_SOURCE_AGE_DAYS}) — re-run that supplier for current data.")
 
     exclude_skus = set(exclude_skus) if exclude_skus else None
 

@@ -12,6 +12,7 @@ difference in the displayed fields at all. Three unrelated root causes, so
 the fix isn't a slugify() patch -- it's a uniqueness pass over the merged
 bundle that can't miss a case regardless of why the text collided.
 """
+import os
 import sys
 from pathlib import Path
 
@@ -408,3 +409,29 @@ class TestSupplierTag:
                        for p in (pipelines / supplier).glob("augment*.py")]
             assert sources, supplier
             assert all(tag in s for s in sources), f"{supplier}: augment does not write {tag}"
+
+
+class TestOldSources:
+    """Over MAX_SOURCE_AGE_DAYS a source is named, oldest first; it never blocks."""
+
+    def _csv(self, tmp_path, name, age_days, now):
+        p = tmp_path / name
+        p.write_text("Handle\n", encoding="utf-8")
+        t = now - age_days * 86400
+        os.utime(p, (t, t))
+        return p
+
+    def test_only_sources_past_the_limit_are_named_oldest_first(self, tmp_path):
+        now = 2_000_000_000
+        fresh = self._csv(tmp_path, "a.csv", 2.9, now)
+        old = self._csv(tmp_path, "b.csv", 4, now)
+        older = self._csv(tmp_path, "c.csv", 12, now)
+        got = UB.old_sources([fresh, old, older], now=now)
+        assert [p.name for p, _ in got] == [older.name, old.name]
+
+    def test_an_old_source_does_not_block_the_bundle(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(UB, "stale_sources", lambda s: [])
+        monkeypatch.setattr(UB, "old_sources", lambda s: [(Path("x.csv"), 12.0)])
+        monkeypatch.setattr(UB, "collect_source_csvs", lambda d=None: [Path("x.csv")])
+        _, err = UB.prepare_upload_files(dry_run=True)
+        assert "days old" not in (err or "")

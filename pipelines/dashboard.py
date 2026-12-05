@@ -1397,6 +1397,16 @@ def step4_section():
                     f"built from, so bundling is blocked until their augment step is "
                     f"re-run:" + _nl + _nl + _nl.join(_lines)
                 )
+            _old = _upload_bundle.old_sources(_sources)
+            if _old:
+                _nl = chr(10)
+                _lines = [f"- `{p.name}` — {a:.1f} days" for p, a in _old]
+                st.warning(
+                    f"{len(_old)} supplier CSV(s) are more than "
+                    f"{_upload_bundle.MAX_SOURCE_AGE_DAYS} days old. Bundling still works, "
+                    f"but re-run those suppliers first for current products:"
+                    + _nl + _nl + _nl.join(_lines)
+                )
             # Bundling before enriching produces a valid upload that is simply
             # missing images it could have had — worth a nudge, not a block.
             _pending = load_enrich_scan().get("total_needs_paid", 0)
