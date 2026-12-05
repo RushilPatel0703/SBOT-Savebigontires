@@ -13,12 +13,15 @@ already been overwritten:
   every supplier SKU looks "not in store", every gate passes on nothing, and a
   run with create_products tries to create the whole catalog again. --force
   (ctx.force) lets an intentional wipe through.
-- Per-location stock. current_qty is the stock location's available quantity,
-  not the variant's total over all locations, which is what sync writes back.
-  Units sitting at any other location are collected in ctx.offsite_stock so
-  sync_inventory can set them to 0. Items with no inventory level at the stock
-  location go in ctx.unstocked_items: sync activates them there instead of
-  setting a quantity, which Shopify would refuse (ITEM_NOT_STOCKED_AT_LOCATION).
+- Per-location stock. Supplier stock is kept at the same quantity at every
+  location in config.SHOPIFY_INVENTORY_LOCATIONS. ctx.location_levels holds each
+  item's available quantity there ({item: {location gid: qty}}), and sync diffs
+  per location against it. A level missing from that map means the item isn't
+  stocked there yet: sync activates it instead of setting a quantity, which
+  Shopify would refuse (ITEM_NOT_STOCKED_AT_LOCATION). current_qty in the mirror
+  is the highest of those levels, so validate's "still has stock" test sees a
+  SKU with units at any of them. Units at locations outside the list go in
+  ctx.offsite_stock, which sync zeroes only if config.ZERO_STORE_LOCATIONS.
 """
 
 import config
@@ -63,10 +66,12 @@ def run(ctx, shopify):
             })
 
         _shrink_gate(ctx, len(rows))
-        ctx.offsite_stock, ctx.unstocked_items = (
-            _apply_location_stock(ctx, shopify, rows) if rows else ([], set()))
+        ctx.inventory_locations, ctx.location_levels, ctx.offsite_stock = (
+            _apply_location_stock(ctx, shopify, rows) if rows else ({}, {}, []))
+        step.details["inventory_locations"] = list(ctx.inventory_locations.values())
         step.details["offsite_levels"] = len(ctx.offsite_stock)
-        step.details["not_stocked_at_stock_location"] = len(ctx.unstocked_items)
+        step.details["levels_not_stocked"] = sum(
+            len(ctx.inventory_locations) - len(lv) for lv in ctx.location_levels.values())
 
         # upsert mirror, then remove mirror rows for products no longer in the
         # store. Both are warehouse-backend calls rather than inline GraphQL:
@@ -106,28 +111,33 @@ def _shrink_gate(ctx, new_count):
 
 
 def _apply_location_stock(ctx, shopify, rows):
-    """Set each row's current_qty to the stock location's available quantity.
-    Returns (non-zero levels at every other location, inventory items with no
-    level at the stock location)."""
-    stock_loc = shopify.primary_location_id()      # also checks SHOPIFY_STOCK_LOCATION
+    """Read every item's level at each inventory location.
+
+    Returns ({location gid: name}, {item: {location gid: available}} restricted
+    to those locations, non-zero levels at every other location). Sets each
+    row's current_qty to the highest of its inventory-location levels."""
+    targets = shopify.inventory_locations()        # raises if a configured name is missing
     locations, levels = shopify.fetch_inventory_levels()
     names = {loc["id"]: loc["name"] for loc in locations}
-    offsite, unstocked = [], set()
+    by_item, offsite = {}, []
     for r in rows:
-        at = levels.get(r["inventory_item_id"]) or {}
-        r["current_qty"] = at.get(stock_loc, 0)
-        if stock_loc not in at and r["inventory_item_id"]:
-            unstocked.add(r["inventory_item_id"])
+        item = r["inventory_item_id"]
+        at = levels.get(item) or {}
+        mine = {loc: qty for loc, qty in at.items() if loc in targets}
+        if item:
+            by_item[item] = mine
+        r["current_qty"] = max(mine.values(), default=0)
         for loc, qty in at.items():
-            if loc != stock_loc and qty != 0:
-                offsite.append({"sku": r["sku"], "inventory_item_id": r["inventory_item_id"],
+            if loc not in targets and qty != 0:
+                offsite.append({"sku": r["sku"], "inventory_item_id": item,
                                 "location_id": loc, "location": names.get(loc, loc),
                                 "qty": qty})
-    units = sum(o["qty"] for o in offsite)
-    ctx.log.info(f"Stock location: {names.get(stock_loc, stock_loc)}. Other locations hold "
-                 f"{units} units across {len(offsite)} levels"
-                 + (" (sync_inventory sets supplier SKUs there to 0)" if offsite else ""))
-    if unstocked:
-        ctx.log.info(f"{len(unstocked)} items aren't stocked at the stock location yet "
-                     f"(sync_inventory activates them there)")
-    return offsite, unstocked
+    unstocked = sum(len(targets) - len(lv) for lv in by_item.values())
+    ctx.log.info(f"Inventory locations: {', '.join(targets.values())}. "
+                 f"{unstocked} item-location levels not stocked yet (sync activates them).")
+    if offsite:
+        ctx.log.info(f"Other locations hold {sum(o['qty'] for o in offsite)} units across "
+                     f"{len(offsite)} levels — "
+                     + ("sync_inventory sets supplier SKUs there to 0" if config.ZERO_STORE_LOCATIONS
+                        else "left alone (ZERO_STORE_LOCATIONS is off)"))
+    return targets, by_item, offsite

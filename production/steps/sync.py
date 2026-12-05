@@ -9,18 +9,23 @@ outcome. A circuit breaker aborts if the failure rate climbs.
 Actions:
   price_update   — round(merged_price) differs from live price
                    (merged_price is already the final, marked-up price)
-  inventory_set  — merged_qty differs from live qty
-  inventory_zero — mapped SKU of this type absent from snapshot, live qty ≠ 0
-  inventory_activate — like inventory_set, for an item with no inventory level
-                   at the stock location yet: inventoryActivate stocks it there
+  inventory_set  — merged_qty differs from the live level at one inventory location
+  inventory_zero — mapped SKU of this type absent from snapshot, with a non-zero
+                   level at an inventory location
+  inventory_activate — like inventory_set, for an item with no level at that
+                   inventory location yet: inventoryActivate stocks it there
                    with the quantity (inventorySetQuantities would refuse it)
   inventory_store_zero — a supplier SKU in this run's snapshot that holds units
-                   at a location other than the stock location; set to 0 there
-                   (config.ZERO_STORE_LOCATIONS). SKUs outside the snapshot keep
-                   their store stock: they may be ones the client manages by hand.
+                   at a location outside config.SHOPIFY_INVENTORY_LOCATIONS; set
+                   to 0 there, only if config.ZERO_STORE_LOCATIONS (off). SKUs
+                   outside the snapshot keep their stock: they may be ones the
+                   client manages by hand.
 
-Quantities are per location: the catalog step sets current_qty to the stock
-location's available, and every write goes to one location.
+Quantities are per location. Every inventory location gets the same supplier
+quantity (the client's layout: each store and Supplier Ordering Stock show the
+same number), so a SKU can produce one action per location. The levels come
+from the catalog step in the same process (ctx.location_levels); without them
+the inventory sync refuses to run rather than guess what each location holds.
 """
 
 import config
@@ -132,46 +137,72 @@ def run_prices(ctx, shopify, dry_run):
 
 
 # ── inventory ──────────────────────────────────────────────────────────────────
+def _inventory_work(ctx):
+    """(sets, zeros) as per-location work items:
+    (action, sku, inventory_item_id, old_qty, new_qty, location_gid)."""
+    targets = getattr(ctx, "inventory_locations", None)
+    levels = getattr(ctx, "location_levels", None)
+    if not targets or levels is None:
+        raise RuntimeError(
+            "sync_inventory needs the catalog step's per-location levels from this "
+            "same run — run it with the catalog step, not on its own.")
+    snap = ctx.wh.select(f"""
+        select ms.sku, sp.inventory_item_id, ms.merged_qty::int as new_qty
+        from merged_snapshot ms
+        join shopify_products sp on sp.sku = ms.sku
+        where ms.run_id = {ctx.run_id}
+          and ms.product_type in ({_types_sql(ctx)})
+        order by ms.sku;
+    """)
+    gone = ctx.wh.select(f"""
+        select sp.sku, sp.inventory_item_id
+        from shopify_products sp
+        where sp.product_type in ({_shopify_types_sql(ctx)})
+          and not exists (
+              select 1 from merged_snapshot ms
+              where ms.run_id = {ctx.run_id} and ms.sku = sp.sku
+          )
+        order by sp.sku;
+    """)
+    sets, zeros = [], []
+    for r in snap:
+        item, new = r["inventory_item_id"], int(r["new_qty"] or 0)
+        if not item:
+            continue
+        at = levels.get(item, {})
+        for loc in targets:
+            old = at.get(loc)
+            if old is None:
+                sets.append(("inventory_activate", r["sku"], item, None, new, loc))
+            elif old != new:
+                sets.append(("inventory_set", r["sku"], item, old, new, loc))
+    for r in gone:
+        at = levels.get(r["inventory_item_id"], {})
+        zeros += [("inventory_zero", r["sku"], r["inventory_item_id"], at[loc], 0, loc)
+                  for loc in targets if at.get(loc)]
+    return sets, zeros
+
+
 def run_inventory(ctx, shopify, dry_run):
     with ctx.step("sync_inventory") as step:
-        sets = ctx.wh.select(f"""
-            select ms.sku, sp.inventory_item_id,
-                   sp.current_qty::int as old_qty, ms.merged_qty::int as new_qty
-            from merged_snapshot ms
-            join shopify_products sp on sp.sku = ms.sku
-            where ms.run_id = {ctx.run_id}
-              and ms.product_type in ({_types_sql(ctx)})
-              and ms.merged_qty is distinct from sp.current_qty
-            order by ms.sku;
-        """)
-        zeros = ctx.wh.select(f"""
-            select sp.sku, sp.inventory_item_id, sp.current_qty::int as old_qty
-            from shopify_products sp
-            where sp.product_type in ({_shopify_types_sql(ctx)})
-              and coalesce(sp.current_qty, 0) <> 0
-              and not exists (
-                  select 1 from merged_snapshot ms
-                  where ms.run_id = {ctx.run_id} and ms.sku = sp.sku
-              )
-            order by sp.sku;
-        """)
-        location_gid = None if dry_run else shopify.primary_location_id()
-        unstocked = getattr(ctx, "unstocked_items", None) or set()
-        work = ([("inventory_activate" if r["inventory_item_id"] in unstocked else "inventory_set",
-                  r["sku"], r["inventory_item_id"], r["old_qty"], int(r["new_qty"]), location_gid)
-                 for r in sets] +
-                [("inventory_zero", r["sku"], r["inventory_item_id"], r["old_qty"], 0, location_gid)
-                 for r in zeros])
+        sets, zeros = _inventory_work(ctx)
+        work = sets + zeros
         store_zeros = _store_zeros(ctx)
         work += [("inventory_store_zero", o["sku"], o["inventory_item_id"], o["qty"], 0,
                   o["location_id"]) for o in store_zeros]
         step.rows_in = len(work)
+        names = dict(ctx.inventory_locations)
+        names.update({o["location_id"]: o["location"] for o in store_zeros})
         n_activate = sum(1 for item in work if item[0] == "inventory_activate")
-        ctx.log.info(f"Inventory diff: {len(sets)} qty changes ({n_activate} of them first "
-                     f"stocked at the stock location), {len(zeros)} zero-outs, "
-                     f"{len(store_zeros)} store-location zero-outs")
-        for loc, n in sorted(_count_by(store_zeros, "location").items()):
-            ctx.log.info(f"  store-location zero-outs at {loc}: {n}")
+        ctx.log.info(f"Inventory diff: {len(sets)} location-level changes across "
+                     f"{len({w[1] for w in sets})} SKUs ({n_activate} first stocked at a "
+                     f"location), {len(zeros)} zero-outs, {len(store_zeros)} "
+                     f"other-location zero-outs")
+        per_loc = {}
+        for w in work:
+            per_loc[names.get(w[5], w[5])] = per_loc.get(names.get(w[5], w[5]), 0) + 1
+        for loc, n in sorted(per_loc.items()):
+            ctx.log.info(f"  {loc}: {n}")
 
         breaker = CircuitBreaker(ctx.log)
         applied = 0
@@ -218,18 +249,25 @@ def run_inventory(ctx, shopify, dry_run):
             applied += sum(1 for s, _ in outcomes.values() if s in ("applied", "dry_run"))
             ctx.record_sync_actions([
                 {"sku": sku, "action": action,
-                 "old_value": str(old), "new_value": str(new),
+                 # sync_actions has no location column, so new_value names it
+                 # ("6 @ Kamloops") and a SKU's nine actions can be told apart.
+                 "old_value": None if old is None else str(old),
+                 "new_value": f"{new} @ {names.get(loc, loc)}",
                  "status": outcomes[j][0], "error": outcomes[j][1]}
-                for j, (action, sku, _, old, new, _loc) in enumerate(batch)
+                for j, (action, sku, _, old, new, loc) in enumerate(batch)
             ])
             n_failed = sum(1 for s, _ in outcomes.values() if s == "failed")
-            ctx.log.info(f"  inventory batch {i + 1}: {len(batch)} items, "
+            ctx.log.info(f"  inventory batch {i + 1}/{len(batches)} "
+                         f"({names.get(batch[0][5], batch[0][5])}): {len(batch)} items, "
                          f"{n_failed} failed")
 
         step.rows_out = applied
-        step.details.update({"qty_changes": len(sets), "activations": n_activate,
+        step.details.update({"level_changes": len(sets),
+                             "skus_changed": len({w[1] for w in sets}),
+                             "activations": n_activate,
                              "zero_outs": len(zeros),
                              "store_zero_outs": len(store_zeros),
+                             "per_location": per_loc,
                              "failed": breaker.failed})
         if not dry_run:
             step.details["shopify_cost"] = shopify.cost_summary()
@@ -239,7 +277,7 @@ def run_inventory(ctx, shopify, dry_run):
 
 
 def _store_zeros(ctx):
-    """Non-zero levels at non-stock locations, for SKUs in this run's snapshot."""
+    """Non-zero levels outside the inventory locations, for SKUs in this run's snapshot."""
     if not config.ZERO_STORE_LOCATIONS:
         return []
     offsite = getattr(ctx, "offsite_stock", None)

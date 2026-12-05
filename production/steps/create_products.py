@@ -4,9 +4,9 @@
 New SKUs = merged_snapshot(run) minus the shopify_products mirror. Each one is
 looked up in the latest Shopify_SEO_*.csv per supplier (the same files the
 manual admin import used), created as a single-variant ACTIVE product with
-tracked inventory at the primary location, then published to the Online Store
-channel. Created products are inserted into the mirror immediately so the
-price/inventory sync steps that follow see no diff.
+tracked inventory at every inventory location (config.SHOPIFY_INVENTORY_LOCATIONS),
+then published to the Online Store channel. Created products are inserted into
+the mirror immediately so the price/inventory sync steps that follow see no diff.
 
 Price comes from merged_snapshot + markup (single pricing source of truth, same
 as sync_prices) — the SEO file's Variant Price may be stale. Qty comes from
@@ -128,9 +128,9 @@ def run(ctx, shopify, dry_run):
         ctx.log.info(f"Handles checked against the store: {len(wanted)}, "
                      f"{len(store_owners)} already taken")
 
-        location_gid = publication_gid = None
+        location_gids = publication_gid = None
         if not dry_run:
-            location_gid = shopify.primary_location_id()
+            location_gids = list(shopify.inventory_locations())
             publication_gid = shopify.online_store_publication_id()
             if publication_gid is None:
                 ctx.log.warning(
@@ -190,7 +190,7 @@ def run(ctx, shopify, dry_run):
                             tags=_split_tags(definition.get("Tags")),
                             handle=handle,
                             sku=sku, price=price, qty=row["qty"],
-                            location_gid=location_gid,
+                            location_gids=location_gids,
                             image_url=(definition.get("Image Src") or "").strip() or None,
                             seo_title=(definition.get("SEO Title") or "").strip() or None,
                             seo_description=(definition.get("SEO Description") or "").strip() or None,
@@ -211,6 +211,13 @@ def run(ctx, shopify, dry_run):
                             "refreshed_at": "now()",
                             "last_run_id": ctx.run_id,
                         })
+                        # The sync reads per-location levels from the catalog step,
+                        # which ran before this product existed. Record what was just
+                        # set, or the sync would try to stock it a second time.
+                        levels = getattr(ctx, "location_levels", None)
+                        if levels is not None:
+                            levels[result["inventory_item_id"]] = {
+                                gid: int(row["qty"]) for gid in location_gids}
                         status = "applied"
                     except ShopifyError as e:
                         status, error = "failed", str(e)[:500]

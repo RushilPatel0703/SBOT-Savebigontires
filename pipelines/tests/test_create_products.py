@@ -89,8 +89,9 @@ class FakeShopify:
         self.taken = taken or {}          # handle → {product_id, title, skus}
         self.fail_with = fail_with        # exception every create_product raises
 
-    def primary_location_id(self):
-        return "gid://shopify/Location/1"
+    def inventory_locations(self):
+        return {"gid://shopify/Location/1": "Supplier Ordering Stock",
+                "gid://shopify/Location/2": "Kamloops"}
 
     def online_store_publication_id(self):
         return None                       # token without the publication scopes
@@ -229,3 +230,22 @@ def test_tripped_breaker_still_records_and_logs_every_attempt(create_products, t
     failed_lines = [r.message for r in caplog.records if "create failed SKU" in r.message]
     assert len(failed_lines) == 50 and "boom" in failed_lines[0]
     assert ctx.step_obj.details["failed"] == 50
+
+
+def test_new_product_is_stocked_at_every_inventory_location(create_products, tmp_path):
+    """The same quantity at each store and Supplier Ordering Stock, and the
+    levels recorded so the inventory sync that follows sees no diff."""
+    _write_seo(tmp_path, [
+        "falken-wildpeak-at3w-lt285-70r17,Falken Wildpeak A/T3W LT285/70R17,<p>x</p>,"
+        "Falken,,Tires,\"tires, falken\",TRUE,28037115,399.99,https://img/x.jpg,SEO t,SEO d",
+    ])
+    ctx = FakeCtx([{"product_type": "tires", "sku": "28037115", "price": 412.5, "qty": 8}])
+    ctx.location_levels = {}
+    shopify = FakeShopify()
+
+    create_products.run(ctx, shopify, dry_run=False)
+
+    assert shopify.created[0]["location_gids"] == ["gid://shopify/Location/1",
+                                                   "gid://shopify/Location/2"]
+    assert ctx.location_levels == {"gid://shopify/InventoryItem/1": {
+        "gid://shopify/Location/1": 8, "gid://shopify/Location/2": 8}}

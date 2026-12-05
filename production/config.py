@@ -63,16 +63,29 @@ SHOPIFY_CLIENT_SECRET = (os.environ.get("SHOPIFY_CLIENT_SECRET")
 SHOPIFY_API_VERSION = (os.environ.get("SHOPIFY_API_VERSION")
                        or os.environ.get("SBOT_SHOPIFY_API_VERSION", "2026-01"))
 
-# The one location supplier stock is written to. It must be the store's primary
-# location (preflight and primary_location_id() refuse to write otherwise). Every
-# other location is a store, which holds no stock of its own: Shopify adds the
-# locations together, so units left at a store show up as extra stock online.
-# The same layout inventory_csv.py uses. Set it empty to skip the name check.
-SHOPIFY_STOCK_LOCATION = (os.environ.get("SHOPIFY_STOCK_LOCATION")
-                          or os.environ.get("SBOT_SHOPIFY_STOCK_LOCATION")
-                          or "Supplier Ordering Stock").strip()
-# Set a supplier SKU's quantity to 0 at every non-stock location that holds any.
-ZERO_STORE_LOCATIONS = True
+# Every location that gets the supplier quantity, by name. The client keeps the
+# same number at each store and at Supplier Ordering Stock, which is how the live
+# store already held its stock (sampled 2026-12-05: 500 supplier SKUs, all
+# stocked at exactly these nine). Shopify adds locations together, so the online
+# total reads nine times the supplier's stock; that is the client's decision.
+# An item not yet stocked at one of these is activated there. A name missing
+# from the store stops the run (preflight and inventory_locations() refuse to
+# guess), because a renamed store would otherwise silently stop being synced.
+# Comma-separated override: SHOPIFY_INVENTORY_LOCATIONS.
+DEFAULT_INVENTORY_LOCATIONS = (
+    "Supplier Ordering Stock",
+    "Burnaby - Byrne Road", "Burnaby - MacPherson Avenue",
+    "Kamloops", "Kelowna - Fenwick Rd", "Kelowna - Hwy 97",
+    "Langley", "Maple Ridge", "Salmon Arm",
+)
+SHOPIFY_INVENTORY_LOCATIONS = tuple(
+    n.strip() for n in (os.environ.get("SHOPIFY_INVENTORY_LOCATIONS")
+                        or os.environ.get("SBOT_SHOPIFY_INVENTORY_LOCATIONS")
+                        or ",".join(DEFAULT_INVENTORY_LOCATIONS)).split(",") if n.strip())
+# Set a supplier SKU's quantity to 0 at every location NOT in the list above.
+# Off: those locations (Coast Meridian, Movana, Paradise on the live store) hold
+# none of the supplier SKUs, and the sync has no business there.
+ZERO_STORE_LOCATIONS = False
 SHOPIFY_GRAPHQL_URL = f"https://{SHOPIFY_SHOP}/admin/api/{SHOPIFY_API_VERSION}/graphql.json"
 
 # Shops that are safe to write to without an extra confirmation. Anything else

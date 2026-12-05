@@ -13,18 +13,19 @@ prefix, the low-qty floor and the safety gates all apply exactly as in a sync.
 They run against their own DuckDB file (Data/warehouse_sbot.duckdb by default)
 so this store's run history never mixes with the API store's.
 
-Only one location gets the quantity. Shopify adds every location together, so
-writing the supplier quantity to all nine showed nine times the real stock. The
-merged quantity goes on SUPPLIER_LOCATION and every store is set to 0: the stores
-hold no stock of their own, and the customer's store travels on the order as a
-cart attribute. A store where a product is "not stocked" stays that way.
+Every inventory location gets the same quantity: each store and Supplier
+Ordering Stock show the supplier's number, the layout the live store keeps and
+the sync writes (config.SHOPIFY_INVENTORY_LOCATIONS, decided 2026-12-05).
+Locations outside that list are left alone. Shopify adds locations together,
+so the online total reads nine times the supplier stock; that is the client's
+call. --stock-location-only writes the 2026-10-30 layout instead: the quantity
+on SUPPLIER_LOCATION and every store at 0.
 
 Only rows whose value changes are written; Shopify leaves the rest alone. A SKU
-with no supplier row keeps its SUPPLIER_LOCATION quantity — the export carries
-no product type, so it cannot tell a dropped supplier product from one the client
-manages by hand (see validate's zero_out_cap note for the same gap on the API
-side). Its stores still go to 0, or an earlier multiplied import would survive
-on every SKU that has since left the feed.
+with no supplier row is left untouched — the export carries no product type, so
+it cannot tell a dropped supplier product from one the client manages by hand
+(see validate's zero_out_cap note for the same gap on the API side). Under
+--stock-location-only its stores still go to 0.
 
 Usage (from production/):
     python inventory_csv.py --export ../inventory_export_1.csv
@@ -102,12 +103,14 @@ def mirror_rows(df, run_id):
     return rows
 
 
-def build_import_every_location(df, targets, only_skus=None, write_all=False):
-    """The pre-2026-10-30 layout, for a store still set up that way (--every-location):
-    every location row of a supplier SKU gets the merged quantity, including rows
-    currently "not stocked". SKUs with no supplier row are left untouched.
-    Shopify adds the locations together, so the store total reads 9x the stock."""
-    out = df[df["_sku"].isin(targets.index)].copy()
+def build_import_every_location(df, targets, only_skus=None, write_all=False,
+                                locations=None):
+    """The default layout: every inventory location row of a supplier SKU gets the
+    merged quantity, including rows currently "not stocked" there. Rows at other
+    locations, and SKUs with no supplier row, are left untouched. `locations`
+    defaults to config.SHOPIFY_INVENTORY_LOCATIONS, the same list the sync writes."""
+    locations = set(locations if locations is not None else config.SHOPIFY_INVENTORY_LOCATIONS)
+    out = df[df["_sku"].isin(targets.index) & df["Location"].str.strip().isin(locations)].copy()
     if only_skus:
         out = out[out["_sku"].isin(only_skus)]
     out["_new_on_hand"] = out["_sku"].map(targets).astype(int) + out["_held"]
@@ -191,10 +194,13 @@ def main():
                     help="Split the output into parts no larger than this (Shopify's limit is 15)")
     ap.add_argument("--force", action="store_true",
                     help="Write the CSV even if validation gates fail")
+    ap.add_argument("--stock-location-only", action="store_true",
+                    help=f"2026-10-30 layout: the quantity on '{SUPPLIER_LOCATION}' only, "
+                         f"every store set to 0 (the default writes every inventory location)")
     ap.add_argument("--every-location", action="store_true",
-                    help="Old layout: every location gets the supplier quantity")
+                    help="Accepted for old scripts; every inventory location is now the default")
     ap.add_argument("--all-rows", action="store_true",
-                    help="With --every-location: write every row, not only changed ones "
+                    help="Write every inventory-location row, not only changed ones "
                          "(use when the export is days old)")
     ap.add_argument("--prices", action="store_true",
                     help="Also write a products-import CSV with each variant's Variant Price")
@@ -216,9 +222,16 @@ def main():
     locations = sorted(df["Location"].unique())
     log.info(f"Export: {len(df):,} rows, {df['_sku'].nunique():,} SKUs, "
              f"{len(locations)} locations ({', '.join(locations)})")
-    if not args.every_location and SUPPLIER_LOCATION not in {loc.strip() for loc in locations}:
+    present = {loc.strip() for loc in locations}
+    if args.stock_location_only and args.every_location:
+        raise SystemExit("--stock-location-only and --every-location contradict each other")
+    if args.stock_location_only and SUPPLIER_LOCATION not in present:
         raise SystemExit(f"{export_path} has no '{SUPPLIER_LOCATION}' location — "
                          f"found {locations}")
+    missing = [loc for loc in config.SHOPIFY_INVENTORY_LOCATIONS if loc not in present]
+    if not args.stock_location_only and missing:
+        raise SystemExit(f"{export_path} lacks inventory location(s) {missing} — "
+                         f"found {locations}. Fix SHOPIFY_INVENTORY_LOCATIONS.")
 
     wh = LocalWarehouse(logger=log, path=args.warehouse)
     wh.migrate()
@@ -240,10 +253,10 @@ def main():
 
         snap = wh.select(f"select sku, merged_qty, merged_price from merged_snapshot where run_id = {ctx.run_id};")
         targets = pd.Series({r["sku"]: int(r["merged_qty"] or 0) for r in snap}, dtype="int64")
-        if args.every_location:
-            out = build_import_every_location(df, targets, args.skus, write_all=args.all_rows)
-        else:
+        if args.stock_location_only:
             out = build_import(df, targets, args.skus)
+        else:
+            out = build_import_every_location(df, targets, args.skus, write_all=args.all_rows)
 
         if args.prices:
             prices = pd.Series({r["sku"]: float(r["merged_price"]) for r in snap
@@ -261,8 +274,10 @@ def main():
         in_store = targets.index.isin(df["_sku"])
         log.info(f"Supplier SKUs: {len(targets):,} merged, {in_store.sum():,} in the store, "
                  f"{(~in_store).sum():,} not in the store (import them first)")
-        log.info(f"Store SKUs with no supplier row ('{SUPPLIER_LOCATION}' left unchanged, "
-                 f"stores set to 0): {(~df['_sku'].drop_duplicates().isin(targets.index)).sum():,}")
+        log.info(f"Store SKUs with no supplier row ("
+                 + (f"'{SUPPLIER_LOCATION}' left unchanged, stores set to 0"
+                    if args.stock_location_only else "left untouched")
+                 + f"): {(~df['_sku'].drop_duplicates().isin(targets.index)).sum():,}")
         log.info(f"Rows to change: {len(out):,} across {out['_sku'].nunique():,} SKUs "
                  f"({(~out['_stocked']).sum():,} currently 'not stocked' at that location)")
         for loc, n in out["Location"].value_counts().sort_index().items():

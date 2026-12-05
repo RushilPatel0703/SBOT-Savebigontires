@@ -52,7 +52,7 @@ def check_store():
         data = client.execute(
             "{ shop { name myshopifyDomain } "
             "  currentAppInstallation { accessScopes { handle } } "
-            "  locations(first: 20, includeInactive: false) { nodes { id name isPrimary } } }",
+            "  locations(first: 50, includeInactive: false) { nodes { id name isPrimary } } }",
             label="preflight")
     except ShopifyError as e:
         return [_check("shopify_reachable", FAIL,
@@ -80,30 +80,34 @@ def check_store():
         f"missing scope(s): {missing}" if missing else f"{len(scopes)} scopes, all required present",
         scopes=scopes, missing=missing))
 
-    # The reason primary_location_id() no longer trusts locations(first:1) — a
-    # second location appearing is exactly what broke inventory writes before.
+    # Inventory goes to every configured location, matched by name. A missing
+    # name fails here rather than mid-sync (inventory_locations() refuses too).
     nodes = data["locations"]["nodes"]
-    primary = [n for n in nodes if n.get("isPrimary")]
-    want = config.SHOPIFY_STOCK_LOCATION
-    if len(primary) == 1 and want and primary[0]["name"].strip() != want:
+    present = {n["name"].strip() for n in nodes}
+    want = list(config.SHOPIFY_INVENTORY_LOCATIONS)
+    missing = [w for w in want if w not in present]
+    others = sorted(present - set(want))
+    if missing or not want:
         results.append(_check(
             "shopify_location", FAIL,
-            f"'{primary[0]['name']}' is primary, but stock goes to '{want}' "
-            f"(SHOPIFY_STOCK_LOCATION) — make '{want}' primary, or change the setting."))
-    elif len(primary) == 1:
-        others = [n["name"] for n in nodes if not n.get("isPrimary")]
-        detail = f"'{primary[0]['name']}' is primary"
-        if others:
-            detail += (f" (supplier SKUs are set to 0 at: {', '.join(others)})"
-                       if config.ZERO_STORE_LOCATIONS else
-                       f" (inventory will NOT be written to: {', '.join(others)})")
-        results.append(_check("shopify_location", OK, detail,
-                              location=primary[0]["name"], all_locations=[n["name"] for n in nodes]))
+            f"inventory location(s) not in the store: {missing or '(none configured)'} — "
+            f"fix SHOPIFY_INVENTORY_LOCATIONS. Store has: {sorted(present)}",
+            missing=missing, all_locations=sorted(present)))
     else:
-        results.append(_check(
-            "shopify_location", FAIL,
-            f"expected exactly one location with isPrimary=true, found {len(primary)} "
-            f"among {[n['name'] for n in nodes]} — inventory sync would refuse to guess."))
+        detail = f"same quantity written to all {len(want)}: {', '.join(want)}"
+        if others:
+            detail += (f" (supplier SKUs set to 0 at: {', '.join(others)})"
+                       if config.ZERO_STORE_LOCATIONS else
+                       f" (not touched: {', '.join(others)})")
+        results.append(_check("shopify_location", OK, detail,
+                              locations=want, all_locations=sorted(present)))
+
+    # The catalog export is a bulk query; without access every run dies at step 1.
+    try:
+        ok, detail = client.probe_bulk_query_access()
+        results.append(_check("shopify_bulk_queries", OK if ok else FAIL, detail))
+    except ShopifyError as e:
+        results.append(_check("shopify_bulk_queries", WARN, f"could not check: {str(e)[:300]}"))
     return results
 
 

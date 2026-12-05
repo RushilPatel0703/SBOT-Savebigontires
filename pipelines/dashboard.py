@@ -1507,7 +1507,8 @@ def sync_section():
     st.markdown("##### 1 · Check readiness")
     st.caption(
         "Confirms the store answers, the token can write prices and inventory, the "
-        "primary location is unambiguous, and the supplier CSVs are fresh enough."
+        "inventory locations all exist, bulk queries are enabled, and the supplier "
+        "CSVs are fresh enough."
     )
     if st.button("Check readiness", disabled=running):
         with st.spinner("Checking store, token, warehouse and supplier feeds…"):
@@ -1636,7 +1637,9 @@ def sync_section():
             counts[a["action"]] = counts.get(a["action"], 0) + a["n"]
         m1, m2, m3 = st.columns(3)
         m1.metric("Price changes",   counts.get("price_update", 0))
-        m2.metric("Quantity updates", counts.get("inventory_set", 0))
+        # One per location: each SKU's quantity is written at all nine locations.
+        m2.metric("Quantity updates (per location)",
+                  counts.get("inventory_set", 0) + counts.get("inventory_activate", 0))
         m3.metric("Zeroed (no longer supplied)", counts.get("inventory_zero", 0))
 
         failed = sum(a["n"] for a in summary.get("actions", []) if a["status"] == "failed")

@@ -6,7 +6,7 @@ Capabilities:
   fetch_catalog()           — full product+variant export via bulk operation (JSONL)
   update_variant_price()    — productVariantsBulkUpdate (per product)
   set_inventory_quantities()— inventorySetQuantities, up to 250 items per call
-  primary_location_id()     — first active location
+  inventory_locations()     — the configured stock locations, by name
   create_product()          — productSet (synchronous) for new single-variant products
   online_store_publication_id() / publish_product() — sales-channel publishing
     (requires read_publications + write_publications scopes on the app token)
@@ -23,6 +23,16 @@ from core.shopify_auth import ShopifyAuthError, default_provider
 
 class ShopifyError(Exception):
     pass
+
+
+# Since November 2026 Shopify refuses bulk queries from a Dev Dashboard app until
+# they are switched on for it, and switches them off again after 31 days unused.
+# The catalog export is a bulk query, so without this every run fails at step 1.
+BULK_ACCESS_HELP = (
+    "Shopify refused the bulk query: this app doesn't have bulk queries enabled. In the "
+    "Dev Dashboard open Apps -> (this app) -> Settings -> Access requests and click "
+    "'Enable bulk queries'. Access is immediate, and lapses again after 31 days without "
+    "a bulk query.")
 
 
 class ShopifyThrottled(Exception):
@@ -165,43 +175,36 @@ class ShopifyGQL:
 
     # ── locations ──────────────────────────────────────────────────────────────
     #
-    # BUG FIXED: this used `locations(first: 1)` and trusted the result order.
-    # `locations` has NO ordering guarantee, and the store now has two — asked
-    # today, database-testing-2 returns "Kamloops" (isPrimary=false) FIRST and
-    # "Shop location" (isPrimary=true) second. Every inventory write would have
-    # gone to the wrong, unstocked location: Shopify answers those with
-    # ITEM_NOT_STOCKED_AT_LOCATION, so the whole inventory sync fails clean
-    # rather than corrupting quantities — but it fails completely, and the
-    # circuit breaker is what would have stopped the run.
-    #
-    # Filter on isPrimary instead, and refuse to guess if the answer is not
-    # exactly one location. Picking wrong here is silent and store-wide.
-    def primary_location_id(self):
+    # Supplier stock goes to every location named in
+    # config.SHOPIFY_INVENTORY_LOCATIONS, matched by name. Never by position:
+    # `locations` has no ordering guarantee (database-testing-2 once returned a
+    # store before its primary, and every write went to the wrong place). A
+    # configured name the store lacks is refused rather than skipped, because
+    # a renamed store would otherwise quietly stop receiving stock.
+    def inventory_locations(self):
+        """{location gid: name} for every configured inventory location, in
+        config order. Raises ShopifyError if any configured name is missing."""
         data = self.execute(
-            "{ locations(first: 20, includeInactive: false) { nodes { id name isPrimary } } }",
-            label="primary_location_id",
+            "{ locations(first: 50, includeInactive: false) { nodes { id name } } }",
+            label="inventory_locations",
         )
-        nodes = data["locations"]["nodes"]
-        if not nodes:
-            raise ShopifyError("No active locations found in Shopify store.")
-        primary = [n for n in nodes if n.get("isPrimary")]
-        if not primary:
+        by_name = {}
+        for n in data["locations"]["nodes"]:
+            by_name.setdefault(n["name"].strip(), []).append(n["id"])
+        want = config.SHOPIFY_INVENTORY_LOCATIONS
+        if not want:
+            raise ShopifyError("SHOPIFY_INVENTORY_LOCATIONS is empty — no location to write stock to.")
+        missing = [w for w in want if w not in by_name]
+        dupes = [w for w in want if len(by_name.get(w, [])) > 1]
+        if missing or dupes:
             raise ShopifyError(
-                f"No location with isPrimary=true found among {len(nodes)} active "
-                f"location(s): {[n['name'] for n in nodes]} — refusing to guess.")
-        if len(primary) > 1:
-            raise ShopifyError(
-                f"Multiple locations report isPrimary=true: "
-                f"{[n['name'] for n in primary]} — ambiguous, refusing to guess.")
-        want = config.SHOPIFY_STOCK_LOCATION
-        if want and primary[0]["name"].strip() != want:
-            raise ShopifyError(
-                f"The primary location is '{primary[0]['name']}', but stock is meant to go to "
-                f"'{want}' (SHOPIFY_STOCK_LOCATION). Make '{want}' primary in the store, or "
-                f"change the setting — refusing to write stock to a store location.")
+                f"Inventory locations don't match the store — missing: {missing}, "
+                f"ambiguous (same name twice): {dupes}. Active locations: "
+                f"{sorted(by_name)}. Fix SHOPIFY_INVENTORY_LOCATIONS — refusing to guess.")
+        result = {by_name[w][0]: w for w in want}
         if self.log:
-            self.log.info(f"Shopify primary location: {primary[0]['name']} ({primary[0]['id']})")
-        return primary[0]["id"]
+            self.log.info(f"Inventory locations ({len(result)}): {', '.join(want)}")
+        return result
 
     # ── bulk catalog export ────────────────────────────────────────────────────
     CATALOG_QUERY = """
@@ -305,7 +308,12 @@ class ShopifyGQL:
             userErrors { field message }
           }
         }"""
-        data = self.execute(start, {"query": query}, label="bulkOperationRunQuery")
+        try:
+            data = self.execute(start, {"query": query}, label="bulkOperationRunQuery")
+        except ShopifyError as e:
+            if "ACCESS_DENIED" in str(e) or "Access denied for bulkOperationRunQuery" in str(e):
+                raise ShopifyError(BULK_ACCESS_HELP) from e
+            raise
         errs = data["bulkOperationRunQuery"]["userErrors"]
         if errs:
             raise ShopifyError(f"bulkOperationRunQuery userErrors: {errs}")
@@ -324,6 +332,28 @@ class ShopifyGQL:
                 if line:
                     objs.append(json.loads(line))
         return objs
+
+    def probe_bulk_query_access(self):
+        """(ok, detail). Starts a tiny read-only bulk query (location ids), the only
+        way to learn whether bulk queries are enabled for this app."""
+        start = """
+        mutation($query: String!) {
+          bulkOperationRunQuery(query: $query) {
+            bulkOperation { id status }
+            userErrors { field message }
+          }
+        }"""
+        try:
+            data = self.execute(start, {"query": "{ locations { edges { node { id } } } }"},
+                                label="probe_bulk_query")
+        except ShopifyError as e:
+            if "ACCESS_DENIED" in str(e) or "Access denied" in str(e):
+                return False, BULK_ACCESS_HELP
+            raise
+        errs = data["bulkOperationRunQuery"]["userErrors"]
+        if errs:                      # e.g. another bulk query is already running
+            return True, f"enabled (probe not started: {errs[0].get('message')})"
+        return True, "enabled"
 
     def _ensure_no_running_bulk_query(self):
         """A shop may run only ONE bulk query at a time. A previous run that was
@@ -504,9 +534,10 @@ class ShopifyGQL:
     }"""
 
     def create_product(self, *, title, description_html, vendor, product_type,
-                       tags, handle, sku, price, qty, location_gid,
+                       tags, handle, sku, price, qty, location_gids,
                        image_url=None, seo_title=None, seo_description=None):
-        """Create one single-variant product (tracked inventory, ACTIVE).
+        """Create one single-variant product (tracked inventory, ACTIVE), stocked
+        with qty at each of location_gids.
         Returns dict with product_id / variant_id / inventory_item_id / handle.
         """
         product_input = {
@@ -523,11 +554,12 @@ class ShopifyGQL:
                 "sku": sku,
                 "price": f"{price:.2f}",
                 "inventoryItem": {"tracked": True},
+                # The same quantity at every inventory location, as the sync keeps it.
                 "inventoryQuantities": [{
-                    "locationId": location_gid,
+                    "locationId": gid,
                     "name": "available",
                     "quantity": int(qty),
-                }],
+                } for gid in location_gids],
             }],
         }
         if image_url:
